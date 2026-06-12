@@ -1,0 +1,15 @@
+.build/
+
+# Xcode and Swift user state
+.swiftpm/
+Packages/
+Package.resolved
+DerivedData/
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+*.xcuserstate
+
+# Editors
+.vscode/
+.DS_Store
