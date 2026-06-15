@@ -247,14 +247,106 @@ final class MenuSectionHeaderView: NSView {
     }
 }
 
+enum LaunchAgentError: LocalizedError {
+    case executableNotFound
+
+    var errorDescription: String? {
+        switch self {
+        case .executableNotFound:
+            return "Unable to determine an executable path for launch at login."
+        }
+    }
+}
+
+final class LaunchAgentManager {
+    private let fileManager = FileManager.default
+    private let label = "com.catalyst1998.StatusBarMonitor"
+
+    var isEnabled: Bool {
+        fileManager.fileExists(atPath: launchAgentURL.path)
+    }
+
+    @discardableResult
+    func ensureEnabled() -> Error? {
+        guard !isEnabled else { return nil }
+
+        do {
+            try setEnabled(true)
+            return nil
+        } catch {
+            return error
+        }
+    }
+
+    func setEnabled(_ enabled: Bool) throws {
+        if enabled {
+            try installLaunchAgent()
+        } else {
+            try removeLaunchAgent()
+        }
+    }
+
+    private var launchAgentURL: URL {
+        fileManager.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library", isDirectory: true)
+            .appendingPathComponent("LaunchAgents", isDirectory: true)
+            .appendingPathComponent("\(label).plist", isDirectory: false)
+    }
+
+    private func installLaunchAgent() throws {
+        try fileManager.createDirectory(
+            at: launchAgentURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+
+        let plist = try launchAgentPlist()
+        let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+        try data.write(to: launchAgentURL, options: .atomic)
+    }
+
+    private func removeLaunchAgent() throws {
+        guard fileManager.fileExists(atPath: launchAgentURL.path) else { return }
+        try fileManager.removeItem(at: launchAgentURL)
+    }
+
+    private func launchAgentPlist() throws -> [String: Any] {
+        let executablePath = try currentExecutablePath()
+
+        return [
+            "Label": label,
+            "ProgramArguments": [executablePath],
+            "RunAtLoad": true,
+            "KeepAlive": false,
+            "LimitLoadToSessionType": ["Aqua"],
+            "WorkingDirectory": URL(fileURLWithPath: executablePath).deletingLastPathComponent().path
+        ]
+    }
+
+    private func currentExecutablePath() throws -> String {
+        if let executableURL = Bundle.main.executableURL?.resolvingSymlinksInPath(),
+           fileManager.isExecutableFile(atPath: executableURL.path) {
+            return executableURL.path
+        }
+
+        let fallbackPath = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath().path
+        guard fileManager.isExecutableFile(atPath: fallbackPath) else {
+            throw LaunchAgentError.executableNotFound
+        }
+
+        return fallbackPath
+    }
+}
+
 @MainActor
 final class StatusBarApp: NSObject, NSApplicationDelegate {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let metricsProvider = SystemMetricsProvider()
+    private let launchAgentManager = LaunchAgentManager()
     private let byteFormatter = ByteCountFormatter()
     private let timeFormatter = DateFormatter()
     private var timer: Timer?
     private var latestSnapshot: SystemSnapshot?
+    private var launchAgentErrorDescription: String?
 
     override init() {
         byteFormatter.countStyle = .memory
@@ -268,6 +360,11 @@ final class StatusBarApp: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+
+        if let error = launchAgentManager.ensureEnabled() {
+            launchAgentErrorDescription = error.localizedDescription
+            fputs("Failed to enable launch at login: \(error.localizedDescription)\n", stderr)
+        }
 
         if let button = statusItem.button {
             button.image = symbol("waveform.path.ecg")
@@ -332,10 +429,35 @@ final class StatusBarApp: NSObject, NSApplicationDelegate {
         }
 
         menu.addItem(.separator())
+        menu.addItem(actionItem(
+            "Launch at Login",
+            action: #selector(toggleLaunchAtLogin),
+            keyEquivalent: "",
+            symbolName: launchAgentManager.isEnabled ? "checkmark.circle" : "circle"
+        ))
+        menu.items.last?.state = launchAgentManager.isEnabled ? .on : .off
+
+        if let launchAgentErrorDescription {
+            menu.addItem(infoItem("Auto Start", value: launchAgentErrorDescription, symbolName: "exclamationmark.triangle"))
+        }
+
+        menu.addItem(.separator())
         menu.addItem(actionItem("Refresh Now", action: #selector(refreshMetrics), keyEquivalent: "r", symbolName: "arrow.clockwise"))
         menu.addItem(actionItem("Quit", action: #selector(quit), keyEquivalent: "q", symbolName: "power"))
 
         statusItem.menu = menu
+    }
+
+    @objc private func toggleLaunchAtLogin() {
+        do {
+            try launchAgentManager.setEnabled(!launchAgentManager.isEnabled)
+            launchAgentErrorDescription = nil
+        } catch {
+            launchAgentErrorDescription = error.localizedDescription
+            NSSound.beep()
+        }
+
+        rebuildMenu()
     }
 
     private func sectionItem(_ title: String, symbolName: String) -> NSMenuItem {
